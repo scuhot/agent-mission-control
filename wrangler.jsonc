@@ -1,0 +1,44 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "agent-mission-control",
+	"main": "worker/index.ts",
+	"compatibility_date": "2026-12-01",
+	"upload_source_maps": true,
+	"observability": {
+		"enabled": true
+	},
+	// The React SPA (built by Vite into dist/client) is served by Workers Static Assets.
+	// Only API, webhook and websocket routes invoke the Worker script; everything else is
+	// served straight from the edge (asset requests are free and do not count as Worker requests).
+	"assets": {
+		"directory": "./dist/client",
+		"binding": "ASSETS",
+		"not_found_handling": "single-page-application",
+		"run_worker_first": ["/api/*", "/hooks/*"]
+	},
+	// One SQLite-backed Durable Object is the single source of truth (agents, cards, events,
+	// forms, webhooks, API keys). SQLite-backed Durable Objects work on the Workers Free plan.
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "MISSION_CONTROL",
+				"class_name": "MissionControl"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["MissionControl"]
+		}
+	],
+	// Non-secret tunables. Secrets (ADMIN_PASSWORD, SESSION_SECRET) are set with
+	// `wrangler secret put` or prompted by the Deploy to Cloudflare button (see .dev.vars.example).
+	"vars": {
+		"RETENTION_DAYS": "30",
+		"RETENTION_MAX_EVENTS": "10000",
+		"DEFAULT_HEARTBEAT_INTERVAL_SEC": "60",
+		"WEBHOOK_MAX_BODY_BYTES": "262144",
+		"FORM_RATE_LIMIT_PER_MINUTE": "5"
+	}
+}

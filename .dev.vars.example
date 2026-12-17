@@ -1,0 +1,11 @@
+# Secrets for Agent Mission Control.
+# Local dev: copy this file to .dev.vars and change the values.
+# Deploy to Cloudflare: the setup page prompts for each secret listed here.
+# Production: `npx wrangler secret put ADMIN_PASSWORD` (and SESSION_SECRET).
+
+# Password for the dashboard login. Use a long random value.
+ADMIN_PASSWORD=change-me-to-a-long-random-password
+
+# Optional: key used to sign session cookies (openssl rand -hex 32).
+# Leave empty to derive one from ADMIN_PASSWORD.
+SESSION_SECRET=

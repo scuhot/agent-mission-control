@@ -1,0 +1,48 @@
+{
+  "name": "agent-mission-control",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A self-hosted, serverless mission control dashboard for AI agents, running on Cloudflare Workers + Durable Objects.",
+  "license": "MIT",
+  "author": "scuhot",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:ui": "vite",
+    "dev:worker": "wrangler dev --port 8787",
+    "build": "vite build",
+    "deploy": "vite build && wrangler deploy",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.worker.json --noEmit && tsc -p test/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test && npm run build && wrangler deploy --dry-run",
+    "cf-typegen": "wrangler types worker/worker-configuration.d.ts"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_PASSWORD": {
+        "description": "Password for the dashboard login. Pick a long, random value (for example `openssl rand -base64 24`). You can change it later with `wrangler secret put ADMIN_PASSWORD`."
+      },
+      "SESSION_SECRET": {
+        "description": "Optional. Secret used to sign session cookies. Generate one with `openssl rand -hex 32`. If left empty, a key is derived from ADMIN_PASSWORD (changing the password then signs everyone out)."
+      }
+    }
+  },
+  "dependencies": {
+    "framer-motion": "^15.0.3",
+    "lucide-react": "^1.94.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^18.3.33",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-react": "^6.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
+  }
+}
