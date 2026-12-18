@@ -1,9 +1,9 @@
 // Worker entry point.
 // Static assets (the SPA) are served by Workers Static Assets before this code runs.
-// This Worker only sees /api/* and /hooks/* (see `run_worker_first` in wrangler.jsonc).
+// This Worker only sees /api/*, /hooks/* and /mcp (see `run_worker_first` in wrangler.jsonc).
 import { CLIENT_IP_HEADER, MissionControl } from "./mission-control";
 import { HttpError, errorResponse } from "./lib/http";
-import { matchRoute } from "./routes";
+import { allowedMethods, isMcpPath, matchRoute } from "./routes";
 
 export { MissionControl };
 
@@ -14,14 +14,20 @@ export default {
 	async fetch(request, env): Promise<Response> {
 		const url = new URL(request.url);
 
-		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/hooks/")) {
+		const mcp = isMcpPath(url.pathname);
+		if (mcp || url.pathname.startsWith("/api/") || url.pathname.startsWith("/hooks/")) {
 			// Reject unknown routes here so junk traffic never costs a Durable Object request.
-			const match = matchRoute(request.method, url.pathname);
-			if (match === null) return errorResponse(new HttpError(404, "not_found", "No such route"));
-			if (match === "method") return errorResponse(new HttpError(405, "method_not_allowed", `${request.method} is not allowed here`));
+			// (The MCP endpoint answers wrong methods itself, after validating the Origin header.)
+			const match = mcp ? null : matchRoute(request.method, url.pathname);
+			if (!mcp && match === null) return errorResponse(new HttpError(404, "not_found", "No such route"));
+			if (match === "method") {
+				return errorResponse(
+					new HttpError(405, "method_not_allowed", `${request.method} is not allowed here`, undefined, { Allow: allowedMethods(url.pathname).join(", ") }),
+				);
+			}
 
 			// Cheap early check: oversized webhook bodies are refused before reaching the object.
-			if (match.def.id === "receiveWebhook") {
+			if (match?.def.id === "receiveWebhook") {
 				const max = Number(env.WEBHOOK_MAX_BODY_BYTES) || 262144;
 				const len = Number(request.headers.get("content-length") ?? "0");
 				if (len > max) return errorResponse(new HttpError(413, "payload_too_large", `Body exceeds ${max} bytes`));

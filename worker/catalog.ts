@@ -1,4 +1,4 @@
-// Generates the Action Catalog and the OpenAPI document from ROUTES.
+// Generates the Action Catalog, the OpenAPI document and the MCP tool list from ROUTES.
 import { ROUTES, type ParamDef, type RouteDef } from "./routes";
 
 export interface CatalogEntry {
@@ -51,11 +51,14 @@ export function buildCatalog(baseUrl: string, onlyAgentActions = true): CatalogE
 	}));
 }
 
-function schemaFor(p: ParamDef): Record<string, unknown> {
-	const s: Record<string, unknown> = { type: p.type, description: p.description };
+/** JSON Schema (2020-12, also valid OpenAPI 3.1) for one parameter. */
+export function schemaFor(p: ParamDef): Record<string, unknown> {
+	const s: Record<string, unknown> = { type: p.type };
 	if (p.enum) s.enum = [...p.enum];
-	if (p.type === "array") s.items = {};
-	return s;
+	if (p.type === "array") s.items = p.items ? { type: p.items } : {};
+	// Nullable as `anyOf` (single `type` per branch is the most portable form across model providers).
+	if (p.nullable) return { anyOf: [s, { type: "null" }], description: p.description };
+	return { ...s, description: p.description };
 }
 
 export function buildOpenApi(baseUrl: string): Record<string, unknown> {
@@ -74,7 +77,9 @@ export function buildOpenApi(baseUrl: string): Record<string, unknown> {
 			responses: { "200": { description: "OK" }, "4XX": { description: "Error: `{ error, message }`" } },
 		};
 		if (r.description) op.description = r.description;
-		if (bodyParams.length) {
+		if (r.requestBody) {
+			op.requestBody = { required: true, description: r.requestBody.description, content: { "application/json": { schema: r.requestBody.schema } } };
+		} else if (bodyParams.length) {
 			op.requestBody = {
 				required: bodyParams.some((p) => p.required),
 				content: {
@@ -112,4 +117,74 @@ export function buildOpenApi(baseUrl: string): Record<string, unknown> {
 		},
 		paths,
 	};
+}
+
+// ------------------------------------------------------------------ MCP tools
+
+export interface McpTool {
+	name: string;
+	title: string;
+	description: string;
+	inputSchema: Record<string, unknown>;
+	annotations: {
+		title: string;
+		readOnlyHint: boolean;
+		destructiveHint: boolean;
+		idempotentHint: boolean;
+		openWorldHint: boolean;
+	};
+	/** The REST route a call of this tool is dispatched to. */
+	route: RouteDef;
+}
+
+/** Route groups that are never exposed over MCP, whatever their flags say. */
+const MCP_EXCLUDED_GROUPS: ReadonlySet<RouteDef["group"]> = new Set(["Auth", "API keys", "Webhooks", "Forms"]);
+
+/** `createCard` -> `create_card`. */
+export function toolName(routeId: string): string {
+	return routeId.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`);
+}
+
+/**
+ * MCP tools generated from the same route table as the Action Catalog: every agent action,
+ * never an admin-only route (keys, webhooks, forms, login, agent edits).
+ */
+export function buildMcpTools(): McpTool[] {
+	return ROUTES.filter((r) => r.agentAction && r.auth !== "admin" && !MCP_EXCLUDED_GROUPS.has(r.group) && r.id !== "mcp").map((r) => {
+		const params = r.params ?? [];
+		const properties = Object.fromEntries(params.map((p) => [p.name, schemaFor(p)]));
+		const required = params.filter((p) => p.in === "path" || p.required).map((p) => p.name);
+		const inputSchema: Record<string, unknown> = { type: "object", properties, additionalProperties: false };
+		if (required.length) inputSchema.required = required;
+		if (r.example) inputSchema.examples = [withPathExamples(r)];
+		const readOnly = r.method === "GET";
+		const lines = [r.summary + "."];
+		if (r.description) lines.push(r.description);
+		if (params.some((p) => p.name === "version")) {
+			lines.push("Pass the card `version` you last read; on a version_conflict error, re-read the card (get_card) and retry with the current version.");
+		}
+		lines.push(`REST equivalent: ${r.method} ${r.path}.`);
+		return {
+			name: toolName(r.id),
+			title: r.summary,
+			description: lines.join(" "),
+			inputSchema,
+			annotations: {
+				title: r.summary,
+				readOnlyHint: readOnly,
+				destructiveHint: r.method === "DELETE",
+				idempotentHint: readOnly || r.method === "DELETE" || !!r.idempotent,
+				openWorldHint: false,
+			},
+			route: r,
+		};
+	});
+}
+
+function withPathExamples(r: RouteDef): Record<string, unknown> {
+	const ex: Record<string, unknown> = { ...(r.example ?? {}) };
+	for (const p of r.params ?? []) {
+		if (p.in === "path" && ex[p.name] === undefined) ex[p.name] = p.name === "agent" ? "researcher" : "card_123";
+	}
+	return ex;
 }

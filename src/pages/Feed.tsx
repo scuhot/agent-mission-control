@@ -176,6 +176,7 @@ export function FeedPage() {
 													</span>
 												)}
 												{!a && e.actor && <span>· {e.actor}</span>}
+												{isMcp(e.data) && <span className="rounded bg-violet-400/10 px-1 text-violet-300 ring-1 ring-violet-400/20">MCP</span>}
 											</p>
 										</div>
 										<ChevronRight size={15} className={cx("mt-1 shrink-0 text-ink-500 transition", open && "rotate-90")} />
@@ -216,4 +217,9 @@ export function FeedPage() {
 			</div>
 		</div>
 	);
+}
+
+/** Events caused through the MCP endpoint carry `data.via = "mcp"`. */
+function isMcp(data: unknown): boolean {
+	return typeof data === "object" && data !== null && (data as { via?: unknown }).via === "mcp";
 }

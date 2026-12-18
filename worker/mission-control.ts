@@ -17,7 +17,7 @@ import type {
 	Webhook,
 	WebhookPreset,
 } from "../shared/types";
-import { buildCatalog, buildOpenApi } from "./catalog";
+import { buildCatalog, buildOpenApi, type McpTool } from "./catalog";
 import { newId, randomToken, sha256Hex, timingSafeEqual } from "./lib/crypto";
 import { HttpError, bool, errorResponse, int, json, labels, oneOf, parseBody, readBodyLimited, readJson, str } from "./lib/http";
 import { positionForIndex, renumber } from "./lib/kanban";
@@ -25,7 +25,8 @@ import { AGENT_STATUSES, clampInterval, computeHealth, offlineDeadline, type Age
 import { FixedWindowLimiter } from "./lib/ratelimit";
 import { SESSION_COOKIE, clearSessionCookie, parseCookies, sessionCookie, sessionKey, signSession, verifySession } from "./lib/session";
 import { WEBHOOK_PRESETS, verifyWebhook } from "./lib/signatures";
-import { CARD_COLUMNS, CARD_PRIORITIES, EVENT_CATEGORIES, matchRoute, type RouteDef } from "./routes";
+import { MODERN_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, handleMcpRequest, listedTools } from "./mcp";
+import { CARD_COLUMNS, CARD_PRIORITIES, EVENT_CATEGORIES, allowedMethods, isMcpPath, matchRoute, type RouteDef, type RouteMatch } from "./routes";
 import { MIGRATIONS } from "./schema";
 
 /** Header the Worker sets with the real client IP (any client-sent value is overwritten). */
@@ -53,6 +54,8 @@ interface Ctx {
 	caller: Caller;
 	ip: string;
 	route: RouteDef;
+	/** Which interface the call came through; MCP calls are tagged in the activity feed. */
+	via: "rest" | "mcp";
 }
 
 type Row = Record<string, SqlStorageValue>;
@@ -201,13 +204,23 @@ export class MissionControl extends DurableObject<Env> {
 
 	async fetch(req: Request): Promise<Response> {
 		const url = new URL(req.url);
+		const ip = req.headers.get(CLIENT_IP_HEADER) ?? "unknown";
+		// The MCP endpoint answers every method itself (405 + Allow for GET/DELETE, after its Origin check).
+		if (isMcpPath(url.pathname)) return this.handleMcp(req);
+		const match = matchRoute(req.method, url.pathname);
+		if (match === null) return errorResponse(new HttpError(404, "not_found", "No such route"));
+		if (match === "method") {
+			return errorResponse(new HttpError(405, "method_not_allowed", `${req.method} is not allowed here`, undefined, { Allow: allowedMethods(url.pathname).join(", ") }));
+		}
+		return this.execute(req, url, match, ip, null, "rest");
+	}
+
+	/** Runs a route's handler. With `caller` set, authentication already happened (MCP tool calls). */
+	private async execute(req: Request, url: URL, match: RouteMatch, ip: string, caller: Caller | null, via: Ctx["via"]): Promise<Response> {
 		try {
-			const match = matchRoute(req.method, url.pathname);
-			if (match === null) throw new HttpError(404, "not_found", "No such route");
-			if (match === "method") throw new HttpError(405, "method_not_allowed", `${req.method} is not allowed here`);
-			const ip = req.headers.get(CLIENT_IP_HEADER) ?? "unknown";
-			const caller = await this.authenticate(req, url, match.def);
-			const ctx: Ctx = { req, url, params: match.params, caller, ip, route: match.def };
+			if (caller && match.def.auth === "admin") throw new HttpError(403, "forbidden", "Not available to API keys");
+			const who = caller ?? (await this.authenticate(req, url, match.def));
+			const ctx: Ctx = { req, url, params: match.params, caller: who, ip, route: match.def, via };
 			const handler = (this.handlers as Record<string, (c: Ctx) => Promise<Response> | Response>)[match.def.id];
 			if (!handler) throw new HttpError(501, "not_implemented", match.def.id);
 			return await handler(ctx);
@@ -216,6 +229,36 @@ export class MissionControl extends DurableObject<Env> {
 			console.error("Unhandled error", err);
 			return errorResponse(new HttpError(500, "internal_error", "Something went wrong"));
 		}
+	}
+
+	// ------------------------------------------------------------------ MCP
+
+	/** MCP over Streamable HTTP. Tool calls are dispatched to the REST handlers above, as the key's caller. */
+	private handleMcp(req: Request): Promise<Response> {
+		const ip = req.headers.get(CLIENT_IP_HEADER) ?? "unknown";
+		return handleMcpRequest<Caller>(req, {
+			authenticate: async (token) => {
+				const key = await this.lookupKey(token);
+				return key ? { kind: "agent", keyId: key.id, keyName: key.name, agentId: key.agent_id } : null;
+			},
+			callRoute: async (tool, args, caller) => {
+				const internal = toolRequest(tool, args, new URL(req.url).origin);
+				const url = new URL(internal.url);
+				const match = matchRoute(internal.method, url.pathname);
+				if (!match || match === "method" || match.def.id !== tool.route.id) {
+					return { status: 400, body: { error: "validation", message: "Arguments do not form a valid request path" } };
+				}
+				const res = await this.execute(internal, url, match, ip, caller, "mcp");
+				const text = await res.text();
+				let body: unknown = null;
+				try {
+					body = text ? JSON.parse(text) : null;
+				} catch {
+					body = { message: text };
+				}
+				return { status: res.status, body };
+			},
+		});
 	}
 
 	// ------------------------------------------------------------------ auth
@@ -327,6 +370,11 @@ export class MissionControl extends DurableObject<Env> {
 		const event = toEvent(row);
 		this.broadcast({ type: "event", event });
 		return event;
+	}
+
+	/** Emits on behalf of a request; events caused through MCP carry `data.via = "mcp"`. */
+	private emitAs(c: Ctx, e: NewEvent): FeedEvent {
+		return this.emit(c.via === "mcp" ? tagVia(e) : e);
 	}
 
 	broadcast(msg: RealtimeMessage) {
@@ -536,6 +584,7 @@ export class MissionControl extends DurableObject<Env> {
 		source: string;
 		createdBy: string;
 		agentId?: string | null;
+		via?: Ctx["via"];
 	}): Card {
 		const now = Date.now();
 		const id = newId("card_");
@@ -559,7 +608,7 @@ export class MissionControl extends DurableObject<Env> {
 		);
 		const card = this.cardWithCount(id);
 		this.broadcast({ type: "card", card });
-		this.emit({
+		const created: NewEvent = {
 			category: "task",
 			type: "card.created",
 			summary: `${input.createdBy} created "${card.title}" in ${columnLabel(col)}`,
@@ -567,7 +616,8 @@ export class MissionControl extends DurableObject<Env> {
 			agentId: input.agentId ?? null,
 			actor: input.createdBy,
 			data: { column: col, priority: card.priority, assignee: card.assignee, source: input.source },
-		});
+		};
+		this.emit(input.via === "mcp" ? tagVia(created) : created);
 		return card;
 	}
 
@@ -606,7 +656,20 @@ export class MissionControl extends DurableObject<Env> {
 		// ---------------- system
 		health: () => json({ ok: true, time: Date.now() }),
 
-		catalog: (c: Ctx) => json({ baseUrl: c.url.origin, actions: buildCatalog(c.url.origin, true), all: buildCatalog(c.url.origin, false) }),
+		catalog: (c: Ctx) =>
+			json({
+				baseUrl: c.url.origin,
+				actions: buildCatalog(c.url.origin, true),
+				all: buildCatalog(c.url.origin, false),
+				mcp: {
+					endpoint: `${c.url.origin}/mcp`,
+					transport: "streamable-http",
+					auth: "Authorization: Bearer <API key>",
+					protocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
+					latestProtocolVersion: MODERN_PROTOCOL_VERSION,
+					tools: listedTools().map((t) => t.name),
+				},
+			}),
 
 		openapi: (c: Ctx) => json(buildOpenApi(c.url.origin)),
 
@@ -642,12 +705,12 @@ export class MissionControl extends DurableObject<Env> {
 			if (!ok) {
 				this.recordFailure(ipKey, now);
 				this.recordFailure("login:*", now);
-				this.emit({ category: "auth", type: "auth.login_failed", level: "warning", summary: "Failed dashboard sign-in attempt", actor: "public" });
+				this.emitAs(c, { category: "auth", type: "auth.login_failed", level: "warning", summary: "Failed dashboard sign-in attempt", actor: "public" });
 				throw new HttpError(401, "invalid_password", "Wrong password");
 			}
 			this.sql.exec("DELETE FROM auth_throttle WHERE key = ?", ipKey);
 			const token = await signSession(await this.getSessionKey(), now);
-			this.emit({ category: "auth", type: "auth.login", level: "success", summary: "Admin signed in", actor: "admin" });
+			this.emitAs(c, { category: "auth", type: "auth.login", level: "success", summary: "Admin signed in", actor: "admin" });
 			return json({ ok: true }, 200, { "Set-Cookie": sessionCookie(token, c.url) });
 		},
 
@@ -700,7 +763,7 @@ export class MissionControl extends DurableObject<Env> {
 			);
 			const agent = this.agentById(id)!;
 			this.broadcast({ type: "agent", agent });
-			this.emit({ category: "agent", type: "agent.registered", summary: `Agent ${name} registered`, agentId: id, actor: this.actorLabel(c.caller) });
+			this.emitAs(c, { category: "agent", type: "agent.registered", summary: `Agent ${name} registered`, agentId: id, actor: this.actorLabel(c.caller) });
 			return json({ agent, created: true }, 201);
 		},
 
@@ -722,7 +785,7 @@ export class MissionControl extends DurableObject<Env> {
 					desk,
 					Date.now(),
 				);
-				this.emit({ category: "agent", type: "agent.registered", summary: `Agent ${ident} registered (first heartbeat)`, agentId: id, actor: this.actorLabel(c.caller) });
+				this.emitAs(c, { category: "agent", type: "agent.registered", summary: `Agent ${ident} registered (first heartbeat)`, agentId: id, actor: this.actorLabel(c.caller) });
 				a = this.findAgent(id)!;
 			}
 			if (c.caller.kind === "agent" && c.caller.agentId && c.caller.agentId !== a.id) {
@@ -754,12 +817,12 @@ export class MissionControl extends DurableObject<Env> {
 			// Only meaningful changes reach the feed; routine heartbeats are summarized hourly.
 			const actor = agent.name;
 			if (prevHealth === "offline" && status !== "offline") {
-				this.emit({ category: "agent", type: "agent.online", level: "success", summary: `${agent.name} is online (${status})`, agentId: a.id, actor });
+				this.emitAs(c, { category: "agent", type: "agent.online", level: "success", summary: `${agent.name} is online (${status})`, agentId: a.id, actor });
 			} else if (a.status !== status) {
-				this.emit({ category: "agent", type: "agent.status", summary: `${agent.name} is now ${status}`, agentId: a.id, actor, data: { from: a.status, to: status } });
+				this.emitAs(c, { category: "agent", type: "agent.status", summary: `${agent.name} is now ${status}`, agentId: a.id, actor, data: { from: a.status, to: status } });
 			}
 			if ((task ?? null) !== (a.task ?? null) && task) {
-				this.emit({ category: "agent", type: "agent.task", summary: `${agent.name} started: ${task}`, agentId: a.id, cardId: cardId ?? null, actor, data: { task, message } });
+				this.emitAs(c, { category: "agent", type: "agent.task", summary: `${agent.name} started: ${task}`, agentId: a.id, cardId: cardId ?? null, actor, data: { task, message } });
 			}
 			if (status !== "offline") await this.ensureAlarmBy(offlineDeadline(now, interval) + 1000);
 			return json({ ok: true, agent, nextHeartbeatInSec: interval });
@@ -788,7 +851,7 @@ export class MissionControl extends DurableObject<Env> {
 			this.sql.exec("DELETE FROM agents WHERE id = ?", a.id);
 			this.sql.exec("UPDATE cards SET assignee = NULL WHERE assignee = ?", a.id);
 			this.broadcast({ type: "agent_deleted", id: a.id });
-			this.emit({ category: "agent", type: "agent.deleted", summary: `Agent ${a.name} removed`, actor: this.actorLabel(c.caller) });
+			this.emitAs(c, { category: "agent", type: "agent.deleted", summary: `Agent ${a.name} removed`, actor: this.actorLabel(c.caller) });
 			return json({ ok: true });
 		},
 
@@ -813,6 +876,7 @@ export class MissionControl extends DurableObject<Env> {
 				source: c.caller.kind === "agent" ? "agent" : "manual",
 				createdBy: this.actorLabel(c.caller, agentId),
 				agentId,
+				via: c.via,
 			});
 			return json({ card }, 201);
 		},
@@ -845,7 +909,7 @@ export class MissionControl extends DurableObject<Env> {
 			const card = this.cardWithCount(row.id);
 			this.broadcast({ type: "card", card });
 			const changed = Object.keys(sets);
-			this.emit({
+			this.emitAs(c, {
 				category: "task",
 				type: "card.updated",
 				summary: `${this.actorLabel(c.caller, agentId)} updated "${card.title}"${changed.length ? ` (${changed.join(", ")})` : ""}`,
@@ -872,7 +936,7 @@ export class MissionControl extends DurableObject<Env> {
 			const card = this.cardWithCount(row.id);
 			this.broadcast({ type: "card", card });
 			if (before.col !== column) {
-				this.emit({
+				this.emitAs(c, {
 					category: "task",
 					type: "card.moved",
 					level: column === "done" ? "success" : "info",
@@ -895,7 +959,7 @@ export class MissionControl extends DurableObject<Env> {
 			const card = this.cardWithCount(row.id);
 			this.broadcast({ type: "card", card });
 			const who = assignee ? (this.agentById(assignee)?.name ?? assignee) : null;
-			this.emit({
+			this.emitAs(c, {
 				category: "task",
 				type: "card.assigned",
 				summary: who ? `"${card.title}" assigned to ${who}` : `"${card.title}" unassigned`,
@@ -918,7 +982,7 @@ export class MissionControl extends DurableObject<Env> {
 			this.sql.exec("INSERT INTO comments (id, card_id, author, agent_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?)", id, card.id, author, agentId, body, now);
 			const fresh = this.cardWithCount(card.id);
 			this.broadcast({ type: "card", card: fresh });
-			this.emit({
+			this.emitAs(c, {
 				category: "task",
 				type: "card.commented",
 				summary: `${author} commented on "${card.title}": ${body.slice(0, 120)}`,
@@ -935,7 +999,7 @@ export class MissionControl extends DurableObject<Env> {
 			this.sql.exec("DELETE FROM comments WHERE card_id = ?", card.id);
 			this.sql.exec("DELETE FROM cards WHERE id = ?", card.id);
 			this.broadcast({ type: "card_deleted", id: card.id });
-			this.emit({ category: "task", type: "card.deleted", summary: `"${card.title}" deleted`, cardId: card.id, actor: this.actorLabel(c.caller) });
+			this.emitAs(c, { category: "task", type: "card.deleted", summary: `"${card.title}" deleted`, cardId: card.id, actor: this.actorLabel(c.caller) });
 			return json({ ok: true });
 		},
 
@@ -982,7 +1046,7 @@ export class MissionControl extends DurableObject<Env> {
 		logEvent: async (c: Ctx) => {
 			const b = await readJson(c.req);
 			const agentId = this.actingAgent(c.caller, b.agentId);
-			const event = this.emit({
+			const event = this.emitAs(c, {
 				category: oneOf(b.category, "category", EVENT_CATEGORIES) ?? "agent",
 				type: str(b.type, "type", { max: 60 }) ?? "custom",
 				level: oneOf(b.level, "level", ["info", "success", "warning", "error"] as const) ?? "info",
@@ -1017,7 +1081,7 @@ export class MissionControl extends DurableObject<Env> {
 				now,
 				now,
 			);
-			this.emit({ category: "form", type: "form.created", summary: `Form "${title}" created at /f/${slug}`, actor: "admin" });
+			this.emitAs(c, { category: "form", type: "form.created", summary: `Form "${title}" created at /f/${slug}`, actor: "admin" });
 			return json({ form: toForm(this.sql.exec<FormRow>("SELECT * FROM forms WHERE id = ?", id).one()) }, 201);
 		},
 
@@ -1049,7 +1113,7 @@ export class MissionControl extends DurableObject<Env> {
 			const f = this.sql.exec<FormRow>("SELECT * FROM forms WHERE id = ?", c.params.id).toArray()[0];
 			if (!f) throw new HttpError(404, "form_not_found", "No such form");
 			this.sql.exec("DELETE FROM forms WHERE id = ?", f.id);
-			this.emit({ category: "form", type: "form.deleted", summary: `Form "${f.title}" deleted`, actor: "admin" });
+			this.emitAs(c, { category: "form", type: "form.deleted", summary: `Form "${f.title}" deleted`, actor: "admin" });
 			return json({ ok: true });
 		},
 
@@ -1095,7 +1159,7 @@ export class MissionControl extends DurableObject<Env> {
 				});
 				cardId = card.id;
 			}
-			this.emit({
+			this.emitAs(c, {
 				category: "form",
 				type: "form.submission",
 				level: "success",
@@ -1127,7 +1191,7 @@ export class MissionControl extends DurableObject<Env> {
 				bool(b.createCard) ? 1 : 0,
 				Date.now(),
 			);
-			this.emit({ category: "webhook", type: "webhook.created", summary: `Webhook "${name}" created (${preset})`, actor: "admin" });
+			this.emitAs(c, { category: "webhook", type: "webhook.created", summary: `Webhook "${name}" created (${preset})`, actor: "admin" });
 			return json({ webhook: toWebhook(this.sql.exec<WebhookRow>("SELECT * FROM webhooks WHERE id = ?", id).one()), url: `${c.url.origin}/hooks/${id}` }, 201);
 		},
 
@@ -1155,7 +1219,7 @@ export class MissionControl extends DurableObject<Env> {
 			const w = this.sql.exec<WebhookRow>("SELECT * FROM webhooks WHERE id = ?", c.params.id).toArray()[0];
 			if (!w) throw new HttpError(404, "webhook_not_found", "No such webhook");
 			this.sql.exec("DELETE FROM webhooks WHERE id = ?", w.id);
-			this.emit({ category: "webhook", type: "webhook.deleted", summary: `Webhook "${w.name}" deleted`, actor: "admin" });
+			this.emitAs(c, { category: "webhook", type: "webhook.deleted", summary: `Webhook "${w.name}" deleted`, actor: "admin" });
 			return json({ ok: true });
 		},
 
@@ -1168,7 +1232,7 @@ export class MissionControl extends DurableObject<Env> {
 			const verdict = await verifyWebhook({ preset: w.preset as WebhookPreset, secret: w.secret, headerName: w.header_name }, c.req.headers, raw);
 			if (!verdict.ok) {
 				if (this.rejectLogLimiter.hit(w.id).allowed) {
-					this.emit({
+					this.emitAs(c, {
 						category: "webhook",
 						type: "webhook.rejected",
 						level: "warning",
@@ -1199,7 +1263,7 @@ export class MissionControl extends DurableObject<Env> {
 				const v = c.req.headers.get(h);
 				if (v) headers[h] = h === "stripe-signature" ? "[present]" : v;
 			}
-			this.emit({
+			this.emitAs(c, {
 				category: "webhook",
 				type: "webhook.received",
 				summary: `${w.name}: ${eventName}`,
@@ -1228,7 +1292,7 @@ export class MissionControl extends DurableObject<Env> {
 				agentId,
 				Date.now(),
 			);
-			this.emit({ category: "auth", type: "api_key.created", summary: `API key "${name}" created`, agentId, actor: "admin" });
+			this.emitAs(c, { category: "auth", type: "api_key.created", summary: `API key "${name}" created`, agentId, actor: "admin" });
 			const key = toKey(this.sql.exec<KeyRow>("SELECT * FROM api_keys WHERE id = ?", id).one());
 			return json({ key, token, notice: "Copy this key now. It is stored only as a SHA-256 hash and cannot be shown again." }, 201);
 		},
@@ -1239,7 +1303,7 @@ export class MissionControl extends DurableObject<Env> {
 			if (!k.revoked_at) {
 				this.sql.exec("UPDATE api_keys SET revoked_at = ? WHERE id = ?", Date.now(), k.id);
 				this.keyCache.delete(k.hash);
-				this.emit({ category: "auth", type: "api_key.revoked", level: "warning", summary: `API key "${k.name}" revoked`, actor: "admin" });
+				this.emitAs(c, { category: "auth", type: "api_key.revoked", level: "warning", summary: `API key "${k.name}" revoked`, actor: "admin" });
 			}
 			return json({ key: toKey(this.sql.exec<KeyRow>("SELECT * FROM api_keys WHERE id = ?", k.id).one()) });
 		},
@@ -1471,4 +1535,33 @@ export function inferWebhookEvent(headers: Headers, payload: unknown): string {
 		for (const k of ["event", "type", "event_type", "action", "topic"]) if (typeof p[k] === "string") return String(p[k]).slice(0, 80);
 	}
 	return "delivery received";
+}
+
+// ------------------------------------------------------------------ MCP helpers
+
+function tagVia(e: NewEvent): NewEvent {
+	const d = e.data;
+	const data = d === undefined ? { via: "mcp" } : typeof d === "object" && d !== null && !Array.isArray(d) ? { ...(d as Record<string, unknown>), via: "mcp" } : { value: d, via: "mcp" };
+	return { ...e, data };
+}
+
+/** Builds the internal REST request for a tool call: path params, query params, JSON body. */
+function toolRequest(tool: McpTool, args: Record<string, unknown>, origin: string): Request {
+	const params = tool.route.params ?? [];
+	const path = tool.route.path.replace(/:([a-zA-Z]+)/g, (_, k: string) => encodeURIComponent(String(args[k] ?? "")));
+	const url = new URL(path, origin);
+	const body: Record<string, unknown> = {};
+	for (const p of params) {
+		const v = args[p.name];
+		if (v === undefined || p.in === "path") continue;
+		if (p.in === "query") {
+			if (v !== null) url.searchParams.set(p.name, String(v));
+		} else if (p.in === "body") body[p.name] = v;
+	}
+	const hasBody = tool.route.method !== "GET" && tool.route.method !== "DELETE";
+	return new Request(url, {
+		method: tool.route.method,
+		headers: hasBody ? { "Content-Type": "application/json" } : {},
+		body: hasBody ? JSON.stringify(body) : undefined,
+	});
 }

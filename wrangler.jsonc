@@ -8,13 +8,13 @@
 		"enabled": true
 	},
 	// The React SPA (built by Vite into dist/client) is served by Workers Static Assets.
-	// Only API, webhook and websocket routes invoke the Worker script; everything else is
+	// Only API, webhook, websocket and MCP routes invoke the Worker script; everything else is
 	// served straight from the edge (asset requests are free and do not count as Worker requests).
 	"assets": {
 		"directory": "./dist/client",
 		"binding": "ASSETS",
 		"not_found_handling": "single-page-application",
-		"run_worker_first": ["/api/*", "/hooks/*"]
+		"run_worker_first": ["/api/*", "/hooks/*", "/mcp", "/mcp/"]
 	},
 	// One SQLite-backed Durable Object is the single source of truth (agents, cards, events,
 	// forms, webhooks, API keys). SQLite-backed Durable Objects work on the Workers Free plan.

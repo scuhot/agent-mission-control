@@ -1,6 +1,7 @@
 // Single source of truth for every HTTP route.
 // The router, auth checks, the Action Catalog (GET /api/catalog), the OpenAPI document
-// (GET /api/openapi.json) and the dashboard's API reference are all generated from this list.
+// (GET /api/openapi.json), the MCP tool list (POST /mcp) and the dashboard's API reference
+// are all generated from this list.
 
 export type AuthMode = "public" | "admin" | "agent" | "admin_or_agent";
 export type ParamType = "string" | "integer" | "number" | "boolean" | "object" | "array";
@@ -12,6 +13,10 @@ export interface ParamDef {
 	required?: boolean;
 	description: string;
 	enum?: readonly string[];
+	/** Element type for `array` params. */
+	items?: ParamType;
+	/** Also accepts JSON `null` (e.g. to unassign). */
+	nullable?: boolean;
 }
 
 export interface RouteDef {
@@ -26,8 +31,12 @@ export interface RouteDef {
 	params?: ParamDef[];
 	/** Example JSON body (rendered into the example curl). */
 	example?: Record<string, unknown>;
-	/** Listed in the agent Action Catalog. */
+	/** Listed in the agent Action Catalog and exposed as an MCP tool. */
 	agentAction?: boolean;
+	/** Repeating the same call has no additional effect (MCP `idempotentHint`). */
+	idempotent?: boolean;
+	/** Raw request body for routes whose body is not described by `params` (OpenAPI only). */
+	requestBody?: { description: string; schema: Record<string, unknown> };
 }
 
 export const CARD_COLUMNS = ["backlog", "todo", "in_progress", "review", "done"] as const;
@@ -64,6 +73,29 @@ export const ROUTES: RouteDef[] = [
 		agentAction: true,
 	},
 	{ id: "openapi", method: "GET", path: "/api/openapi.json", auth: "public", group: "System", summary: "OpenAPI 3.1 document" },
+	{
+		id: "mcp",
+		method: "POST",
+		path: "/mcp",
+		auth: "agent",
+		group: "System",
+		summary: "MCP endpoint (Model Context Protocol over Streamable HTTP, stateless)",
+		description:
+			"Exposes every agent action of this catalog as an MCP tool. Authenticate with the same API key (`Authorization: Bearer amc_...`). Supports protocol version 2026-07-28 (per-request `_meta`, `server/discover`) and the `initialize`-based versions 2025-11-25, 2025-06-18 and 2025-03-26. Responses are always `application/json`; GET and DELETE return 405 (no standalone SSE stream, no sessions).",
+		requestBody: {
+			description: "A single JSON-RPC 2.0 request or notification (a batch array only for protocol version 2025-03-26).",
+			schema: {
+				type: "object",
+				required: ["jsonrpc", "method"],
+				properties: {
+					jsonrpc: { const: "2.0" },
+					id: { type: ["string", "integer"] },
+					method: { type: "string", examples: ["tools/list", "tools/call", "server/discover", "initialize"] },
+					params: { type: "object" },
+				},
+			},
+		},
+	},
 	{
 		id: "state",
 		method: "GET",
@@ -105,6 +137,7 @@ export const ROUTES: RouteDef[] = [
 		group: "Agents",
 		summary: "Register an agent (idempotent by name: re-registering updates it)",
 		agentAction: true,
+		idempotent: true,
 		params: [
 			{ name: "name", in: "body", type: "string", required: true, description: "Unique agent name, e.g. `researcher`" },
 			{ name: "role", in: "body", type: "string", description: "Short role/description" },
@@ -130,6 +163,7 @@ export const ROUTES: RouteDef[] = [
 			{ name: "task", in: "body", type: "string", description: "What the agent is working on right now" },
 			{ name: "cardId", in: "body", type: "string", description: "Kanban card the agent is working on" },
 			{ name: "message", in: "body", type: "string", description: "Free-form status message" },
+			{ name: "heartbeatIntervalSec", in: "body", type: "integer", description: "Change the expected heartbeat interval (10-3600)" },
 		],
 		example: { status: "working", task: "Summarizing Q3 reports", message: "3/7 done" },
 	},
@@ -186,7 +220,7 @@ export const ROUTES: RouteDef[] = [
 			{ name: "column", in: "body", type: "string", enum: CARD_COLUMNS, description: "Defaults to `backlog`" },
 			{ name: "priority", in: "body", type: "string", enum: CARD_PRIORITIES, description: "Defaults to `medium`" },
 			{ name: "assignee", in: "body", type: "string", description: "Agent id or name" },
-			{ name: "labels", in: "body", type: "array", description: "List of label strings" },
+			{ name: "labels", in: "body", type: "array", items: "string", description: "List of label strings" },
 			agentIdParam,
 		],
 		example: { title: "Draft launch blog post", column: "todo", priority: "high", assignee: "writer", labels: ["content"] },
@@ -215,7 +249,7 @@ export const ROUTES: RouteDef[] = [
 			{ name: "title", in: "body", type: "string", description: "Title" },
 			{ name: "description", in: "body", type: "string", description: "Description" },
 			{ name: "priority", in: "body", type: "string", enum: CARD_PRIORITIES, description: "Priority" },
-			{ name: "labels", in: "body", type: "array", description: "Labels" },
+			{ name: "labels", in: "body", type: "array", items: "string", description: "Labels" },
 			agentIdParam,
 		],
 		example: { version: 3, description: "Outline approved, writing section 2" },
@@ -248,7 +282,7 @@ export const ROUTES: RouteDef[] = [
 		params: [
 			{ name: "id", in: "path", type: "string", required: true, description: "Card id" },
 			versionParam,
-			{ name: "assignee", in: "body", type: "string", required: true, description: "Agent id or name, or null to unassign" },
+			{ name: "assignee", in: "body", type: "string", required: true, nullable: true, description: "Agent id or name, or null to unassign" },
 			agentIdParam,
 		],
 		example: { version: 5, assignee: "reviewer" },
@@ -276,6 +310,7 @@ export const ROUTES: RouteDef[] = [
 		group: "Kanban",
 		summary: "Delete a card",
 		agentAction: true,
+		idempotent: true,
 		params: [{ name: "id", in: "path", type: "string", required: true, description: "Card id" }],
 	},
 
@@ -309,6 +344,8 @@ export const ROUTES: RouteDef[] = [
 			{ name: "category", in: "body", type: "string", enum: EVENT_CATEGORIES, description: "Defaults to `agent`" },
 			{ name: "level", in: "body", type: "string", enum: ["info", "success", "warning", "error"], description: "Defaults to `info`" },
 			{ name: "data", in: "body", type: "object", description: "Arbitrary JSON payload" },
+			{ name: "type", in: "body", type: "string", description: "Event type, e.g. `deploy.finished` (defaults to `custom`)" },
+			{ name: "cardId", in: "body", type: "string", description: "Related card id" },
 			agentIdParam,
 		],
 		example: { summary: "Deployed docs site", level: "success", data: { url: "https://example.com" } },
@@ -470,6 +507,16 @@ const compiled: Compiled[] = ROUTES.map((def) => {
 export interface RouteMatch {
 	def: RouteDef;
 	params: Record<string, string>;
+}
+
+/** The MCP endpoint (with or without a trailing slash). */
+export function isMcpPath(pathname: string): boolean {
+	return pathname === "/mcp" || pathname === "/mcp/";
+}
+
+/** Methods registered for a path (for the `Allow` header of a 405). */
+export function allowedMethods(pathname: string): string[] {
+	return [...new Set(compiled.filter((c) => c.regex.test(pathname)).map((c) => c.def.method))];
 }
 
 /** Returns the matching route, `"method"` when the path exists with another method, or null. */

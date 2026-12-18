@@ -1,4 +1,4 @@
-import { AlertTriangle, BookOpen, KeyRound, Plus, Search } from "lucide-react";
+import { AlertTriangle, BookOpen, KeyRound, Plug, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import type { ApiKey } from "../../shared/types";
 import { Badge, Button, Code, CopyButton, EmptyState, MethodBadge, Modal, PageHeader, useToast } from "../components/ui";
@@ -31,6 +31,7 @@ export function IntegrationsPage() {
 		<div className="mx-auto max-w-5xl space-y-8">
 			<PageHeader title="API & Keys" subtitle="Give agents an API key, then let them drive the board, the feed and their own presence through the Action Catalog." />
 			<KeysSection />
+			<McpSection />
 			<CatalogSection />
 		</div>
 	);
@@ -168,6 +169,145 @@ function KeysSection() {
 					</div>
 				</div>
 			</Modal>
+		</section>
+	);
+}
+
+interface McpInfo {
+	endpoint: string;
+	protocolVersions: string[];
+	tools: string[];
+}
+
+type McpClient = "claude-desktop" | "claude-connector" | "claude-code" | "cursor" | "vscode";
+
+const MCP_CLIENTS: { id: McpClient; label: string }[] = [
+	{ id: "claude-desktop", label: "Claude Desktop" },
+	{ id: "claude-connector", label: "Claude connector" },
+	{ id: "claude-code", label: "Claude Code" },
+	{ id: "cursor", label: "Cursor" },
+	{ id: "vscode", label: "VS Code" },
+];
+
+/** Config snippets for popular MCP clients. The API key stays a placeholder; paste your own. */
+function mcpSnippet(client: McpClient, endpoint: string): { file: string; code: string; note: string } {
+	const json = (v: unknown) => JSON.stringify(v, null, 2);
+	switch (client) {
+		case "claude-desktop":
+			return {
+				file: "claude_desktop_config.json",
+				note: "Bridges the remote endpoint through mcp-remote (needs Node.js). Keeping the key in env avoids a Windows argument-quoting bug with spaces. Restart Claude Desktop after saving.",
+				code: json({
+					mcpServers: {
+						"mission-control": {
+							command: "npx",
+							args: ["-y", "mcp-remote", endpoint, "--header", "Authorization:${AMC_AUTH}"],
+							env: { AMC_AUTH: "Bearer amc_your_key_here" },
+						},
+					},
+				}),
+			};
+		case "claude-connector":
+			return {
+				file: "Customize → Connectors → Add custom connector",
+				note: "The native remote connector is called from Anthropic's cloud, so the Worker must be publicly reachable (not localhost). Choose \"No sign-in\" and add a request header; header support may depend on your plan.",
+				code: `Server URL:      ${endpoint}\nAuthentication:  No sign-in\nRequest header:  authorization = Bearer amc_your_key_here`,
+			};
+		case "claude-code":
+			return {
+				file: "terminal",
+				note: "Adds the server over Streamable HTTP for the current project (use --scope user for all projects).",
+				code: `claude mcp add --transport http mission-control ${endpoint} \\\n  --header "Authorization: Bearer $AMC_API_KEY"`,
+			};
+		case "cursor":
+			return {
+				file: "~/.cursor/mcp.json (or .cursor/mcp.json)",
+				note: "Cursor resolves ${env:NAME} in headers, so the key stays in your shell environment.",
+				code: json({
+					mcpServers: {
+						"mission-control": { url: endpoint, headers: { Authorization: "Bearer ${env:AMC_API_KEY}" } },
+					},
+				}),
+			};
+		case "vscode":
+			return {
+				file: ".vscode/mcp.json",
+				note: "VS Code prompts for the key once and keeps it in its secret storage.",
+				code: json({
+					inputs: [{ type: "promptString", id: "amc-api-key", description: "Agent Mission Control API key", password: true }],
+					servers: {
+						"mission-control": { type: "http", url: endpoint, headers: { Authorization: "Bearer ${input:amc-api-key}" } },
+					},
+				}),
+			};
+	}
+}
+
+function McpSection() {
+	const [info, setInfo] = useState<McpInfo | null>(null);
+	const [client, setClient] = useState<McpClient>("claude-desktop");
+	useEffect(() => {
+		api<{ mcp: McpInfo }>("/api/catalog")
+			.then((r) => setInfo(r.mcp))
+			.catch(() => undefined);
+	}, []);
+	const endpoint = info?.endpoint ?? `${window.location.origin}/mcp`;
+	const snippet = mcpSnippet(client, endpoint);
+
+	return (
+		<section>
+			<div className="mb-3 flex items-center justify-between">
+				<h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+					<Plug size={15} /> MCP server
+				</h2>
+				{info && <span className="text-xs text-ink-400">{info.tools.length} tools</span>}
+			</div>
+			<p className="mb-4 text-xs text-ink-400">
+				Every agent action below is also an MCP tool, so Claude, Cursor or VS Code can drive the board directly. Use the same API key as a bearer token. Streamable HTTP, stateless,
+				protocol versions {info ? info.protocolVersions.join(", ") : "2026-07-28 and earlier"}.
+			</p>
+			<div className="panel space-y-4 p-5">
+				<div>
+					<label className="label">Endpoint</label>
+					<div className="flex items-center gap-2">
+						<code className="flex-1 break-all rounded-lg bg-ink-950/80 px-3 py-2 font-mono text-xs text-cyan-200 ring-1 ring-white/10">{endpoint}</code>
+						<CopyButton text={endpoint} />
+					</div>
+				</div>
+				<div>
+					<div className="mb-2 flex flex-wrap gap-1.5" role="tablist">
+						{MCP_CLIENTS.map((c) => (
+							<button
+								key={c.id}
+								role="tab"
+								aria-selected={client === c.id}
+								onClick={() => setClient(c.id)}
+								className={cx(
+									"rounded-lg px-2.5 py-1 text-xs ring-1 transition",
+									client === c.id ? "bg-cyan-400/10 text-cyan-200 ring-cyan-400/30" : "text-ink-300 ring-white/10 hover:bg-white/[0.04]",
+								)}
+							>
+								{c.label}
+							</button>
+						))}
+					</div>
+					<p className="mb-2 font-mono text-[11px] text-ink-500">{snippet.file}</p>
+					<div className="relative">
+						<Code>{snippet.code}</Code>
+						<CopyButton text={snippet.code} className="absolute right-2 top-2" />
+					</div>
+					<p className="mt-2 text-xs text-ink-400">{snippet.note}</p>
+				</div>
+				{info && (
+					<div className="flex flex-wrap gap-1.5">
+						{info.tools.map((t) => (
+							<code key={t} className="kbd">
+								{t}
+							</code>
+						))}
+					</div>
+				)}
+			</div>
 		</section>
 	);
 }
